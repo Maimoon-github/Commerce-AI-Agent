@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from arq import ArqRedis, create_pool
+from arq.connections import RedisSettings
 from redis.asyncio import Redis
 
 from app.config import get_settings
@@ -29,6 +31,17 @@ def create_redis_client(url: str | None = None) -> Redis:
     """Create an async Redis client decoding responses as UTF-8 strings."""
     target_url = url or get_settings().redis_url
     return Redis.from_url(target_url, decode_responses=True)
+
+
+def get_arq_redis_settings(url: str | None = None) -> RedisSettings:
+    """Build ARQ RedisSettings from the configured Redis DSN."""
+    target_url = url or get_settings().redis_url
+    return RedisSettings.from_dsn(target_url)
+
+
+async def create_arq_pool(url: str | None = None) -> ArqRedis:
+    """Create an async ARQ Redis pool for enqueueing and inspecting jobs."""
+    return await create_pool(get_arq_redis_settings(url))
 
 
 async def deduplicate_wamid(
