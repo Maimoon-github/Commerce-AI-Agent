@@ -1,0 +1,25 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & caches
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Dashboard (Next.js)
+dashboard/node_modules/
+dashboard/.next/
+
+# OS & logs
+.DS_Store
+*.log
+
+# Test coverage
+coverage.xml
+.coverage

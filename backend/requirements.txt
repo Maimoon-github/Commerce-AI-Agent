@@ -1,0 +1,34 @@
+# Web server, webhook, admin REST & WebSockets
+fastapi
+uvicorn[standard]
+
+# Config & schema validation (.env loaded natively via pydantic-settings)
+pydantic
+pydantic-settings
+
+# Admin authentication
+pyjwt[crypto]
+pwdlib[argon2]
+
+# Official Google Gemini SDK
+google-genai
+
+# Async HTTP client (WhatsApp Cloud API + Shopify Store API)
+httpx
+
+# Queue, parallel async workers, per-phone locks & Pub/Sub
+redis
+arq
+
+# PostgreSQL ORM, async driver & migrations
+sqlalchemy[asyncio]
+asyncpg
+alembic
+
+# Retries & structured logging
+tenacity
+structlog
+
+# Testing
+pytest
+pytest-asyncio
