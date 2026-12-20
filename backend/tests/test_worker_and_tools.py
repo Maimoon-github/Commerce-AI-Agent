@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from app.clients.gemini import GeminiTurnResult
 from app.clients.shopify import ShopifyClient
@@ -268,6 +269,13 @@ async def test_worker_post_llm_human_takeover_discards_draft(
     assert result == {"status": "discarded_human_takeover", "phone": phone}
     assert len(gemini.calls) == 1
     assert fake_whatsapp.sent_messages == []
+    async with fake_db.session_factory()() as db:
+        bot_rows = (
+            await db.execute(
+                select(Message).where(Message.phone == phone, Message.sender == "bot")
+            )
+        ).scalars().all()
+    assert bot_rows == []
 
 
 @pytest.mark.asyncio

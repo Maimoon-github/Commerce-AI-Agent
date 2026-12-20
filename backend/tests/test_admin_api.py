@@ -14,6 +14,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.api.deps import create_access_token
 from app.config import get_settings
+import jwt
 from app.db.models import (
     FAQ,
     AdminUser,
@@ -47,6 +48,14 @@ async def test_admin_auth_login_logout_and_unauthenticated_401(
 ) -> None:
     unauth = await client.get("/api/admin/tickets")
     assert unauth.status_code == 401
+    for method, path in (
+        ("GET", "/api/admin/settings"),
+        ("GET", "/api/admin/faqs"),
+        ("GET", "/api/admin/analytics/summary"),
+        ("POST", "/api/admin/conversations/+15550001111/takeover"),
+    ):
+        resp = await client.request(method, path)
+        assert resp.status_code == 401, f"Expected 401 on {method} {path}"
 
     bad_pw = await client.post(
         "/api/admin/auth/login",
@@ -380,6 +389,82 @@ async def test_faqs_get_and_put_ignores_unknown_client_id_on_insert(
     assert faqs[0]["answer"] == "1-3 business days."
     assert faqs[1]["id"] == 2  # Client-supplied unknown ID 9999 ignored on insert
     assert faqs[1]["question"] == "Return window?"
+
+
+@pytest.mark.asyncio
+async def test_admin_expired_and_tampered_jwt_rejected_401(
+    client: httpx.AsyncClient,
+    admin_user: AdminUser,
+    test_settings: Any,
+) -> None:
+    expired_token = jwt.encode(
+        {
+            "sub": str(admin_user.id),
+            "email": admin_user.email,
+            "role": admin_user.role,
+            "exp": datetime.now(timezone.utc) - timedelta(minutes=5),
+        },
+        test_settings.jwt_secret_key,
+        algorithm=test_settings.jwt_algorithm,
+    )
+    expired_resp = await client.get(
+        "/api/admin/settings",
+        headers={"Authorization": f"Bearer {expired_token}"},
+    )
+    assert expired_resp.status_code == 401
+
+    tampered_token = jwt.encode(
+        {
+            "sub": str(admin_user.id),
+            "email": admin_user.email,
+            "role": admin_user.role,
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=30),
+        },
+        "wrong-signing-secret-with-at-least-32-chars",
+        algorithm=test_settings.jwt_algorithm,
+    )
+    tampered_resp = await client.get(
+        "/api/admin/settings",
+        headers={"Authorization": f"Bearer {tampered_token}"},
+    )
+    assert tampered_resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_catalog_product_schema_and_sync_exclude_pricing_columns(
+    client: httpx.AsyncClient,
+    fake_db: InMemoryAsyncDB,
+    fake_shopify: FakeShopifyClient,
+    operator_user: AdminUser,
+) -> None:
+    column_names = {col.name for col in CatalogProduct.__table__.columns}
+    for forbidden in ("price", "compare_at_price", "inventory_quantity", "in_stock"):
+        assert forbidden not in column_names
+
+    fake_shopify.catalog_products = [
+        {
+            "shopify_product_id": "prod_pricing_test",
+            "title": "Mineral SPF",
+            "handle": "mineral-spf",
+            "concerns": ["sun"],
+            "routine_step": "spf",
+            "description": "Lightweight SPF 50.",
+            "active": True,
+            "price": "99.99",
+            "inventory_quantity": 42,
+        }
+    ]
+    resp = await client.post(
+        "/api/admin/catalog/sync",
+        headers=_auth_headers(operator_user),
+    )
+    assert resp.status_code == 200
+    async with fake_db.session_factory()() as db:
+        synced = await db.get(CatalogProduct, "prod_pricing_test")
+        assert synced is not None
+        assert synced.title == "Mineral SPF"
+        assert not hasattr(synced, "price")
+        assert not hasattr(synced, "inventory_quantity")
 
 
 @pytest.mark.asyncio

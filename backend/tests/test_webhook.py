@@ -180,6 +180,32 @@ async def test_webhook_post_oversized_body_returns_413_before_hmac(
 
 
 @pytest.mark.asyncio
+async def test_webhook_post_chunked_streaming_oversized_body_returns_413(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_arq: FakeArqPool,
+) -> None:
+    monkeypatch.setenv("WEBHOOK_MAX_BODY_BYTES", "64")
+    get_settings.cache_clear()
+
+    async def _chunked_body():
+        yield b'{"entry": "'
+        yield b"x" * 40
+        yield b"y" * 40
+        yield b'"}'
+
+    # Async generator sends Transfer-Encoding: chunked without Content-Length,
+    # exercising the streaming byte-counter path inside webhook.py before HMAC.
+    resp = await client.post(
+        "/webhook",
+        content=_chunked_body(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert fake_arq.enqueued == []
+
+
+@pytest.mark.asyncio
 async def test_webhook_post_ignores_status_only_events(
     client: httpx.AsyncClient,
     test_settings: Any,

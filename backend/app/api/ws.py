@@ -70,10 +70,12 @@ async def admin_events_ws(
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         for task in done:
+            if task.cancelled():
+                continue
             exc = task.exception()
             if exc is not None and not isinstance(exc, (WebSocketDisconnect, asyncio.CancelledError)):
                 raise exc
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, asyncio.CancelledError):
         logger.debug("Admin WebSocket client disconnected")
     finally:
         for task in tasks:
