@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 from tenacity import (
+    RetryCallState,
     retry,
     retry_if_exception,
     stop_after_attempt,
@@ -18,6 +19,8 @@ from app.config import get_settings
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
+_DOMAIN_RE = re.compile(r"^[a-zA-Z0-9.-]+$")
+_FALLBACK_WAIT = wait_exponential_jitter(initial=0.5, max=4.0)
 
 
 def _is_retryable_error(exc: BaseException) -> bool:
@@ -28,6 +31,23 @@ def _is_retryable_error(exc: BaseException) -> bool:
         status_code = exc.response.status_code
         return status_code == 429 or status_code >= 500
     return False
+
+
+def _wait_with_retry_after(retry_state: RetryCallState) -> float:
+    """Honor numeric Retry-After header on 429/503 (capped at 4.0s), falling back to jitter."""
+    outcome = retry_state.outcome
+    if outcome is not None and outcome.failed:
+        exc = outcome.exception()
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (429, 503):
+            raw_retry_after = exc.response.headers.get("Retry-After")
+            if raw_retry_after is not None:
+                try:
+                    seconds = float(raw_retry_after.strip())
+                    if seconds >= 0:
+                        return min(seconds, 4.0)
+                except ValueError:
+                    pass
+    return _FALLBACK_WAIT(retry_state)
 
 
 def _strip_html(raw_html: str | None) -> str:
@@ -112,12 +132,15 @@ def _extract_tracking_urls(order: dict[str, Any]) -> list[str]:
 
 
 def _normalize_domain(domain: str) -> str:
-    """Strip URL scheme and trailing slashes from a Shopify store domain."""
+    """Strip URL scheme and trailing slashes from a Shopify store domain and validate host."""
     cleaned = domain.strip()
     for prefix in ("https://", "http://"):
         if cleaned.startswith(prefix):
             cleaned = cleaned[len(prefix) :]
-    return cleaned.rstrip("/")
+    cleaned = cleaned.rstrip("/")
+    if cleaned and not _DOMAIN_RE.match(cleaned):
+        raise ValueError(f"Invalid Shopify store domain: {domain!r}")
+    return cleaned
 
 
 class ShopifyClient:
@@ -162,7 +185,7 @@ class ShopifyClient:
     @retry(
         retry=retry_if_exception(_is_retryable_error),
         stop=stop_after_attempt(3),
-        wait=wait_exponential_jitter(initial=0.5, max=4.0),
+        wait=_wait_with_retry_after,
         reraise=True,
     )
     async def _get_json(
@@ -251,8 +274,17 @@ class ShopifyClient:
         phone: str,
         order_number: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Fetch live orders from Shopify and normalize fields for worker verification."""
-        params: dict[str, Any] = {"status": "any", "limit": 20}
+        """Fetch live orders from Shopify and strictly filter to the caller's E.164 phone."""
+        from app.worker.tools import normalize_e164
+
+        try:
+            target_phone = normalize_e164(phone)
+        except ValueError:
+            return []
+        if not target_phone:
+            return []
+
+        params: dict[str, Any] = {"status": "any", "limit": 50}
         cleaned_order_number = order_number.strip() if order_number else ""
         if cleaned_order_number:
             params["name"] = cleaned_order_number
@@ -266,6 +298,15 @@ class ShopifyClient:
             order_name = str(order.get("name") or order.get("order_number") or "")
             if target_num and order_name.lstrip("#").lower() != target_num:
                 continue
+
+            raw_customer_phone = _extract_customer_phone(order)
+            try:
+                normalized_customer_phone = normalize_e164(raw_customer_phone)
+            except ValueError:
+                continue
+            if not normalized_customer_phone or normalized_customer_phone != target_phone:
+                continue
+
             email = (
                 order.get("email")
                 or order.get("contact_email")
@@ -282,7 +323,7 @@ class ShopifyClient:
                     ),
                     "tracking_urls": _extract_tracking_urls(order),
                     "order_status_url": str(order.get("order_status_url") or ""),
-                    "customer_phone": _extract_customer_phone(order),
+                    "customer_phone": normalized_customer_phone,
                     "customer_email": str(email),
                     "total_price": str(order.get("total_price") or ""),
                     "currency": str(order.get("currency") or "USD"),

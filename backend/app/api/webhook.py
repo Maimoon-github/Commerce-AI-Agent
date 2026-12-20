@@ -15,7 +15,7 @@ from redis.asyncio import Redis
 
 from app.api.deps import get_arq_pool, get_redis
 from app.config import get_settings
-from app.redis_client import deduplicate_wamid
+from app.redis_client import deduplicate_wamid, delete_wamid_dedup
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +120,31 @@ async def receive_webhook(
 ) -> dict[str, Any]:
     """Verify Meta HMAC signature, deduplicate wamid, enqueue ARQ job, and ack 200 OK."""
     settings = get_settings()
-    raw_body = await request.body()
+    max_bytes = settings.webhook_max_body_bytes
+    content_length_raw = request.headers.get("content-length")
+    if content_length_raw is not None:
+        try:
+            content_length = int(content_length_raw.strip())
+        except ValueError:
+            content_length = -1
+        if content_length > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail="Webhook payload exceeds maximum allowed size",
+            )
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async for chunk in request.stream():
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail="Webhook payload exceeds maximum allowed size",
+            )
+        chunks.append(chunk)
+    raw_body = b"".join(chunks)
+
     _verify_meta_signature(
         raw_body,
         request.headers.get("X-Hub-Signature-256"),
@@ -187,7 +211,20 @@ async def receive_webhook(
                     "phone": from_clean,
                     "body": body,
                 }
-                await arq_pool.enqueue_job("process_inbound_message", job_payload)
+                try:
+                    await arq_pool.enqueue_job("process_inbound_message", job_payload)
+                except Exception as exc:
+                    try:
+                        await delete_wamid_dedup(redis, wamid_clean)
+                    except Exception:
+                        logger.warning(
+                            "Failed cleaning wamid dedup key after enqueue error",
+                            exc_info=True,
+                        )
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Failed to enqueue inbound message",
+                    ) from exc
                 enqueued += 1
 
     return {"status": "ok", "enqueued": enqueued}

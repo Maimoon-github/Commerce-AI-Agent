@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 from tenacity import (
+    RetryCallState,
     retry,
     retry_if_exception,
     stop_after_attempt,
@@ -14,15 +15,34 @@ from tenacity import (
 
 from app.config import get_settings
 
+_FALLBACK_WAIT = wait_exponential_jitter(initial=0.5, max=4.0)
+
 
 def _is_retryable_error(exc: BaseException) -> bool:
-    """Return True only for transport/timeout errors, HTTP 429, or HTTP 5xx."""
-    if isinstance(exc, (httpx.TransportError, httpx.TimeoutException)):
+    """Return True only for pre-request connect errors, HTTP 429, or HTTP 5xx."""
+    if isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)):
         return True
     if isinstance(exc, httpx.HTTPStatusError):
         status_code = exc.response.status_code
         return status_code == 429 or status_code >= 500
     return False
+
+
+def _wait_with_retry_after(retry_state: RetryCallState) -> float:
+    """Honor numeric Retry-After header (capped at 4.0s), falling back to exponential jitter."""
+    outcome = retry_state.outcome
+    if outcome is not None and outcome.failed:
+        exc = outcome.exception()
+        if isinstance(exc, httpx.HTTPStatusError):
+            raw_retry_after = exc.response.headers.get("Retry-After")
+            if raw_retry_after is not None:
+                try:
+                    seconds = float(raw_retry_after.strip())
+                    if seconds >= 0:
+                        return min(seconds, 4.0)
+                except ValueError:
+                    pass
+    return _FALLBACK_WAIT(retry_state)
 
 
 class WhatsAppClient:
@@ -63,7 +83,7 @@ class WhatsAppClient:
     @retry(
         retry=retry_if_exception(_is_retryable_error),
         stop=stop_after_attempt(3),
-        wait=wait_exponential_jitter(initial=0.5, max=4.0),
+        wait=_wait_with_retry_after,
         reraise=True,
     )
     async def send_text_message(self, to_phone: str, body: str) -> dict[str, Any]:

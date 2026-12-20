@@ -27,10 +27,19 @@ RELEASE_LOCK_SCRIPT = (
 )
 
 
-def create_redis_client(url: str | None = None) -> Redis:
+def create_redis_client(
+    url: str | None = None,
+    socket_connect_timeout: float = 2.0,
+    socket_timeout: float = 2.0,
+) -> Redis:
     """Create an async Redis client decoding responses as UTF-8 strings."""
     target_url = url or get_settings().redis_url
-    return Redis.from_url(target_url, decode_responses=True)
+    return Redis.from_url(
+        target_url,
+        decode_responses=True,
+        socket_connect_timeout=socket_connect_timeout,
+        socket_timeout=socket_timeout,
+    )
 
 
 def get_arq_redis_settings(url: str | None = None) -> RedisSettings:
@@ -52,6 +61,31 @@ async def deduplicate_wamid(
     """Atomically claim a WhatsApp message ID; return True if new, False if duplicate."""
     acquired = await redis.set(f"dedup:wamid:{wamid}", "1", nx=True, ex=ttl)
     return bool(acquired)
+
+
+async def delete_wamid_dedup(redis: Redis, wamid: str) -> None:
+    """Delete a claimed WhatsApp message ID deduplication key (e.g. on enqueue failure)."""
+    await redis.delete(f"dedup:wamid:{wamid}")
+
+
+def takeover_flag_key(e164_phone: str) -> str:
+    """Return the Redis key storing fast-path human takeover state for a phone."""
+    return f"takeover:phone:{e164_phone}"
+
+
+async def set_takeover_flag(redis: Redis, phone: str, ttl: int = 300) -> None:
+    """Set a short-lived Redis takeover flag so queued jobs observe takeover immediately."""
+    await redis.set(takeover_flag_key(phone), "1", ex=ttl)
+
+
+async def clear_takeover_flag(redis: Redis, phone: str) -> None:
+    """Clear the Redis takeover flag when handing conversation back to the AI bot."""
+    await redis.delete(takeover_flag_key(phone))
+
+
+async def is_takeover_flag_set(redis: Redis, phone: str) -> bool:
+    """Return True if the fast-path Redis takeover flag is currently set for the phone."""
+    return (await redis.get(takeover_flag_key(phone))) is not None
 
 
 async def _release_lock(redis: Redis, key: str, token: str) -> None:

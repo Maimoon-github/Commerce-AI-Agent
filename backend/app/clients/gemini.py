@@ -12,8 +12,40 @@ from typing import Any
 
 from google import genai
 from google.genai import types
+import httpx
+from tenacity import (
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential_jitter,
+)
 
 from app.config import get_settings
+
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def _is_retryable_gemini_error(exc: BaseException) -> bool:
+    """Return True strictly for transient Gemini/network/timeout errors (never 400/401/403/404)."""
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            asyncio.TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.TransportError,
+        ),
+    ):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in _RETRYABLE_STATUS_CODES
+    status_code = getattr(exc, "code", None)
+    if status_code is None:
+        status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code in _RETRYABLE_STATUS_CODES
+    return False
 
 
 @dataclass(slots=True)
@@ -202,11 +234,14 @@ class GeminiClient:
         model: str | None = None,
         client: genai.Client | None = None,
         temperature: float = 0.3,
+        timeout_seconds: float = 30.0,
     ) -> None:
         settings = get_settings()
         self.api_key = settings.gemini_api_key if api_key is None else api_key
         self.model = settings.gemini_model if model is None else model
         self.temperature = temperature
+        self.timeout_seconds = timeout_seconds
+        self._owns_client = client is None
         self._client: genai.Client | None = client
         if self._client is None and self.api_key:
             self._client = genai.Client(api_key=self.api_key)
@@ -216,6 +251,12 @@ class GeminiClient:
             self._client = genai.Client(api_key=self.api_key)
         return self._client
 
+    @retry(
+        retry=retry_if_exception(_is_retryable_gemini_error),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential_jitter(initial=0.5, max=4.0),
+        reraise=True,
+    )
     async def generate_turn(
         self,
         system_instruction: str,
@@ -234,19 +275,40 @@ class GeminiClient:
         aio_models = getattr(aio_client, "models", None) if aio_client is not None else None
         if aio_models is not None and hasattr(aio_models, "generate_content"):
             try:
-                response = await aio_models.generate_content(
-                    model=self.model,
-                    contents=typed_contents,
-                    config=config,
+                response = await asyncio.wait_for(
+                    aio_models.generate_content(
+                        model=self.model,
+                        contents=typed_contents,
+                        config=config,
+                    ),
+                    timeout=self.timeout_seconds,
                 )
                 return _extract_turn_result(response)
             except NotImplementedError:
                 pass
 
-        response = await asyncio.to_thread(
-            client.models.generate_content,
-            model=self.model,
-            contents=typed_contents,
-            config=config,
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                client.models.generate_content,
+                model=self.model,
+                contents=typed_contents,
+                config=config,
+            ),
+            timeout=self.timeout_seconds,
         )
         return _extract_turn_result(response)
+
+    async def aclose(self) -> None:
+        """Close the underlying Gemini SDK client if owned by this instance."""
+        if not self._owns_client or self._client is None:
+            return
+        aio_client = getattr(self._client, "aio", None)
+        if aio_client is not None:
+            if hasattr(aio_client, "aclose"):
+                await aio_client.aclose()
+            elif hasattr(aio_client, "close"):
+                res = aio_client.close()
+                if asyncio.iscoroutine(res):
+                    await res
+        if hasattr(self._client, "close"):
+            self._client.close()

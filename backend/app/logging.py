@@ -1,6 +1,7 @@
 """Structured JSON logging configuration with recursive secret redaction."""
 
 import logging
+import re
 import sys
 from typing import Any
 
@@ -8,6 +9,10 @@ import structlog
 from structlog.types import EventDict, WrappedLogger
 
 REDACTED_VALUE = "[REDACTED]"
+
+_BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9\-._~+/]+=*")
+_URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+_TOKEN_PARAM_RE = re.compile(r"(?i)\b((?:access_)?token\s*=\s*)([^\s&;,\"']+)")
 
 SENSITIVE_KEYS: frozenset[str] = frozenset(
     {
@@ -25,12 +30,28 @@ SENSITIVE_KEYS: frozenset[str] = frozenset(
         "jwt_secret_key",
         "x-hub-signature-256",
         "x_hub_signature_256",
+        "x-shopify-access-token",
+        "cookie",
+        "set-cookie",
+        "database_url",
+        "redis_url",
+        "handoff_alert_webhook_url",
     }
 )
 
 
+def _scrub_string(text: str) -> str:
+    """Scrub bearer tokens, URL credentials, and inline token parameters from strings."""
+    text = _BEARER_RE.sub(rf"\1{REDACTED_VALUE}", text)
+    text = _URL_CREDS_RE.sub(rf"\1{REDACTED_VALUE}:{REDACTED_VALUE}@", text)
+    text = _TOKEN_PARAM_RE.sub(rf"\1{REDACTED_VALUE}", text)
+    return text
+
+
 def _redact_value(value: Any) -> Any:
-    """Recursively mask sensitive dictionary keys inside nested structures."""
+    """Recursively mask sensitive dictionary keys and token patterns inside nested structures."""
+    if isinstance(value, str):
+        return _scrub_string(value)
     if isinstance(value, dict):
         return {
             key: (
@@ -86,6 +107,9 @@ def configure_logging(log_level: str = "INFO") -> None:
     root_logger.handlers.clear()
     root_logger.addHandler(handler)
     root_logger.setLevel(numeric_level)
+
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
     structlog.configure(
         processors=[

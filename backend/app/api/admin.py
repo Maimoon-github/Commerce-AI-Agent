@@ -56,7 +56,12 @@ from app.db.models import (
     HandoffTicket,
     Message,
 )
-from app.redis_client import phone_lock, publish_event
+from app.redis_client import (
+    clear_takeover_flag,
+    phone_lock,
+    publish_event,
+    set_takeover_flag,
+)
 from app.worker.tools import normalize_e164
 
 logger = logging.getLogger(__name__)
@@ -64,9 +69,22 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
 
+def _mask_phone(phone: str) -> str:
+    """Mask phone digits for logs, keeping at most the last 4 characters."""
+    if len(phone) <= 4:
+        return "****"
+    return f"***{phone[-4:]}"
+
+
 def _require_normalized_phone(raw_phone: str) -> str:
     """Normalize a path phone parameter to E.164 or raise HTTP 400."""
-    normalized = normalize_e164(raw_phone)
+    try:
+        normalized = normalize_e164(raw_phone)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid phone number",
+        ) from exc
     if not normalized:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -139,7 +157,7 @@ async def login_admin(
         value=token,
         httponly=True,
         samesite="lax",
-        secure=(settings.environment == "production"),
+        secure=(settings.environment.strip().lower() == "production"),
         max_age=settings.jwt_expire_minutes * 60,
         path="/",
     )
@@ -149,6 +167,20 @@ async def login_admin(
         token_type="bearer",
         user=AdminUserOut.model_validate(user),
     )
+
+
+@router.post("/auth/logout")
+async def logout_admin(response: Response) -> dict[str, str]:
+    """Clear the HttpOnly admin authentication cookie."""
+    settings = get_settings()
+    response.delete_cookie(
+        key="access_token",
+        httponly=True,
+        samesite="lax",
+        secure=(settings.environment.strip().lower() == "production"),
+        path="/",
+    )
+    return {"status": "ok"}
 
 
 @router.get("/tickets", response_model=TicketListResponse)
@@ -198,6 +230,10 @@ async def get_conversation_messages(
     messages = list((await db.execute(msg_stmt)).scalars().all())
 
     human_takeover = await _is_conversation_taken_over(db, normalized_phone)
+    message_outs = [MessageOut.model_validate(msg) for msg in messages]
+
+    # End read transaction before calling external Shopify API.
+    await db.commit()
 
     live_orders: list[dict[str, Any]] = []
     try:
@@ -207,14 +243,14 @@ async def get_conversation_messages(
     except Exception as exc:
         logger.warning(
             "Failed to fetch live Shopify orders for %s: %s",
-            normalized_phone,
+            _mask_phone(normalized_phone),
             exc,
         )
         live_orders = []
 
     return ConversationMessagesResponse(
         phone=normalized_phone,
-        messages=[MessageOut.model_validate(msg) for msg in messages],
+        messages=message_outs,
         total=total,
         human_takeover=human_takeover,
         live_orders=live_orders,
@@ -273,17 +309,33 @@ async def takeover_conversation(
     await db.commit()
     await db.refresh(ticket)
 
-    await publish_event(
-        redis,
-        "takeover_updated",
-        {
-            "phone": normalized_phone,
-            "human_takeover": True,
-            "ticket_id": ticket.id,
-            "status": ticket.status,
-            "assigned_to": ticket.assigned_to,
-        },
-    )
+    try:
+        await set_takeover_flag(redis, normalized_phone)
+    except Exception as exc:
+        logger.warning(
+            "Best-effort set_takeover_flag failed for %s: %s",
+            _mask_phone(normalized_phone),
+            exc,
+        )
+
+    try:
+        await publish_event(
+            redis,
+            "takeover_updated",
+            {
+                "phone": normalized_phone,
+                "human_takeover": True,
+                "ticket_id": ticket.id,
+                "status": ticket.status,
+                "assigned_to": ticket.assigned_to,
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "Best-effort publish_event failed for takeover (%s): %s",
+            _mask_phone(normalized_phone),
+            exc,
+        )
 
     return TakeoverResponse(
         phone=normalized_phone,
@@ -303,58 +355,77 @@ async def reply_to_conversation(
 ) -> ReplyResponse:
     """Send an outbound human WhatsApp reply under per-phone lock when takeover is active."""
     normalized_phone = _require_normalized_phone(phone)
-    if not await _is_conversation_taken_over(db, normalized_phone):
+    is_taken_over = await _is_conversation_taken_over(db, normalized_phone)
+    await db.commit()
+    if not is_taken_over:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Human takeover must be active before sending a manual reply",
         )
 
     settings = get_settings()
-    async with phone_lock(
-        redis,
-        normalized_phone,
-        ttl=settings.phone_lock_ttl_seconds,
-        wait_timeout=settings.phone_lock_wait_seconds,
-    ):
-        if not await _is_conversation_taken_over(db, normalized_phone):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Human takeover must be active before sending a manual reply",
+    try:
+        async with phone_lock(
+            redis,
+            normalized_phone,
+            ttl=settings.phone_lock_ttl_seconds,
+            wait_timeout=settings.phone_lock_wait_seconds,
+        ):
+            is_taken_over = await _is_conversation_taken_over(db, normalized_phone)
+            await db.commit()
+            if not is_taken_over:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Human takeover must be active before sending a manual reply",
+                )
+
+            wa_response = await whatsapp.send_text_message(normalized_phone, req.body)
+            wa_message_id: str | None = None
+            if isinstance(wa_response, dict):
+                wa_messages = wa_response.get("messages")
+                if isinstance(wa_messages, list) and wa_messages and isinstance(wa_messages[0], dict):
+                    raw_id = wa_messages[0].get("id")
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        wa_message_id = raw_id.strip()
+
+            msg = Message(
+                wa_message_id=wa_message_id,
+                phone=normalized_phone,
+                sender="human",
+                body=req.body,
             )
+            db.add(msg)
+            await db.commit()
+            await db.refresh(msg)
+            msg_out = MessageOut.model_validate(msg)
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Conversation is currently busy; please retry shortly",
+            headers={"Retry-After": "5"},
+        ) from exc
 
-        wa_response = await whatsapp.send_text_message(normalized_phone, req.body)
-        wa_message_id: str | None = None
-        if isinstance(wa_response, dict):
-            wa_messages = wa_response.get("messages")
-            if isinstance(wa_messages, list) and wa_messages and isinstance(wa_messages[0], dict):
-                raw_id = wa_messages[0].get("id")
-                if isinstance(raw_id, str) and raw_id.strip():
-                    wa_message_id = raw_id.strip()
-
-        msg = Message(
-            wa_message_id=wa_message_id,
-            phone=normalized_phone,
-            sender="human",
-            body=req.body,
+    try:
+        await publish_event(
+            redis,
+            "message_created",
+            {
+                "id": msg_out.id,
+                "wa_message_id": msg_out.wa_message_id,
+                "phone": normalized_phone,
+                "sender": "human",
+                "body": msg_out.body,
+            },
         )
-        db.add(msg)
-        await db.commit()
-        await db.refresh(msg)
-
-    await publish_event(
-        redis,
-        "message_created",
-        {
-            "id": msg.id,
-            "wa_message_id": msg.wa_message_id,
-            "phone": normalized_phone,
-            "sender": "human",
-            "body": msg.body,
-        },
-    )
+    except Exception as exc:
+        logger.warning(
+            "Best-effort publish_event failed for manual reply (%s): %s",
+            _mask_phone(normalized_phone),
+            exc,
+        )
 
     return ReplyResponse(
-        message=MessageOut.model_validate(msg),
+        message=msg_out,
         wa_message_id=wa_message_id,
     )
 
@@ -371,41 +442,64 @@ async def resume_conversation(
     settings = get_settings()
 
     resolved_ids: list[int] = []
-    async with phone_lock(
-        redis,
-        normalized_phone,
-        ttl=settings.phone_lock_ttl_seconds,
-        wait_timeout=settings.phone_lock_wait_seconds,
-    ):
-        now = datetime.now(timezone.utc)
-        await _upsert_conversation_takeover(
-            db,
+    try:
+        async with phone_lock(
+            redis,
             normalized_phone,
-            human_takeover=False,
-            now=now,
+            ttl=settings.phone_lock_ttl_seconds,
+            wait_timeout=settings.phone_lock_wait_seconds,
+        ):
+            now = datetime.now(timezone.utc)
+            await _upsert_conversation_takeover(
+                db,
+                normalized_phone,
+                human_takeover=False,
+                now=now,
+            )
+
+            tickets_stmt = select(HandoffTicket).where(
+                HandoffTicket.phone == normalized_phone,
+                HandoffTicket.status.in_(("open", "in_progress")),
+            )
+            open_tickets = list((await db.execute(tickets_stmt)).scalars().all())
+            for ticket in open_tickets:
+                ticket.status = "resolved"
+                ticket.resolved_at = now
+                resolved_ids.append(ticket.id)
+
+            await db.commit()
+
+            try:
+                await clear_takeover_flag(redis, normalized_phone)
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort clear_takeover_flag failed for %s: %s",
+                    _mask_phone(normalized_phone),
+                    exc,
+                )
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Conversation is currently busy; please retry shortly",
+            headers={"Retry-After": "5"},
+        ) from exc
+
+    try:
+        await publish_event(
+            redis,
+            "conversation_resumed",
+            {
+                "phone": normalized_phone,
+                "human_takeover": False,
+                "resolved_ticket_ids": resolved_ids,
+            },
         )
-
-        tickets_stmt = select(HandoffTicket).where(
-            HandoffTicket.phone == normalized_phone,
-            HandoffTicket.status.in_(("open", "in_progress")),
+    except Exception as exc:
+        logger.warning(
+            "Best-effort publish_event failed for resume (%s): %s",
+            _mask_phone(normalized_phone),
+            exc,
         )
-        open_tickets = list((await db.execute(tickets_stmt)).scalars().all())
-        for ticket in open_tickets:
-            ticket.status = "resolved"
-            ticket.resolved_at = now
-            resolved_ids.append(ticket.id)
-
-        await db.commit()
-
-    await publish_event(
-        redis,
-        "conversation_resumed",
-        {
-            "phone": normalized_phone,
-            "human_takeover": False,
-            "resolved_ticket_ids": resolved_ids,
-        },
-    )
 
     return ResumeResponse(
         phone=normalized_phone,
@@ -451,8 +545,6 @@ async def upsert_faqs(
                 "active": item.active,
                 "updated_at": now,
             }
-            if item.id is not None:
-                faq_kwargs["id"] = item.id
             db.add(FAQ(**faq_kwargs))
 
     await db.commit()

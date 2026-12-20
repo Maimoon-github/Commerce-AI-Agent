@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,6 +17,8 @@ from app.db.session import dispose_engine
 from app.logging import configure_logging
 from app.redis_client import create_arq_pool, create_redis_client
 
+logger = logging.getLogger(__name__)
+
 
 async def _close_async_resource(resource: object) -> None:
     """Close an async Redis or ARQ pool cleanly across redis-py/arq versions."""
@@ -27,25 +30,54 @@ async def _close_async_resource(resource: object) -> None:
         await resource.close()
 
 
+async def _shutdown_resources(app: FastAPI) -> None:
+    """Independently close all initialized lifespan resources without masking errors."""
+    for attr_name in ("whatsapp_client", "shopify_client"):
+        client = getattr(app.state, attr_name, None)
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:
+                logger.warning("Failed closing %s during shutdown", attr_name, exc_info=True)
+
+    for attr_name in ("arq_pool", "redis"):
+        resource = getattr(app.state, attr_name, None)
+        if resource is not None:
+            try:
+                await _close_async_resource(resource)
+            except Exception:
+                logger.warning("Failed closing %s during shutdown", attr_name, exc_info=True)
+
+    try:
+        await dispose_engine()
+    except Exception:
+        logger.warning("Failed disposing DB engine during shutdown", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Initialize shared Redis, ARQ, WhatsApp, and Shopify clients and clean up on shutdown."""
     settings = get_settings()
     configure_logging(settings.log_level)
 
-    app.state.redis = create_redis_client(settings.redis_url)
-    app.state.arq_pool = await create_arq_pool(settings.redis_url)
-    app.state.whatsapp_client = WhatsAppClient()
-    app.state.shopify_client = ShopifyClient()
+    app.state.redis = None
+    app.state.arq_pool = None
+    app.state.whatsapp_client = None
+    app.state.shopify_client = None
+
+    try:
+        app.state.redis = create_redis_client(settings.redis_url)
+        app.state.arq_pool = await create_arq_pool(settings.redis_url)
+        app.state.whatsapp_client = WhatsAppClient()
+        app.state.shopify_client = ShopifyClient()
+    except Exception:
+        await _shutdown_resources(app)
+        raise
 
     try:
         yield
     finally:
-        await app.state.whatsapp_client.aclose()
-        await app.state.shopify_client.aclose()
-        await _close_async_resource(app.state.arq_pool)
-        await _close_async_resource(app.state.redis)
-        await dispose_engine()
+        await _shutdown_resources(app)
 
 
 def create_app() -> FastAPI:

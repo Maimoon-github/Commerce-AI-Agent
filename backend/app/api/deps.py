@@ -18,7 +18,7 @@ from app.clients.shopify import ShopifyClient
 from app.clients.whatsapp import WhatsAppClient
 from app.config import get_settings
 from app.db.models import AdminUser
-from app.db.session import get_db
+from app.db.session import get_db, get_session_factory
 
 __all__ = [
     "hash_password",
@@ -83,6 +83,7 @@ def decode_access_token(token: str) -> dict[str, Any]:
         token,
         settings.jwt_secret_key,
         algorithms=[settings.jwt_algorithm],
+        options={"require": ["exp", "sub"]},
     )
     if not isinstance(payload, dict):
         raise jwt.InvalidTokenError("Token payload must be a JSON object")
@@ -159,20 +160,44 @@ async def require_admin_role(
     return current_admin
 
 
-def authenticate_ws_token(websocket: WebSocket) -> dict[str, Any] | None:
-    """Validate JWT from `access_token` cookie, Authorization header, or `token` query param."""
-    token = (
-        websocket.cookies.get("access_token")
-        or _extract_bearer_token(websocket.headers.get("authorization"))
-        or websocket.query_params.get("token")
-    )
-    if not token or not token.strip():
+async def authenticate_ws_token(
+    websocket: WebSocket,
+    db: AsyncSession | None = None,
+) -> dict[str, Any] | None:
+    """Validate JWT from `access_token` cookie (with Origin check) or Authorization header."""
+    settings = get_settings()
+    cookie_token = websocket.cookies.get("access_token")
+    bearer_token = _extract_bearer_token(websocket.headers.get("authorization"))
+
+    if cookie_token and cookie_token.strip():
+        origin = websocket.headers.get("origin")
+        if origin is not None:
+            allowed_origins = {o.rstrip("/") for o in settings.cors_origins_list}
+            if origin.strip().rstrip("/") not in allowed_origins:
+                return None
+        token = cookie_token.strip()
+    elif bearer_token and bearer_token.strip():
+        token = bearer_token.strip()
+    else:
         return None
+
     try:
-        payload = decode_access_token(token.strip())
+        payload = decode_access_token(token)
+        sub_raw = payload.get("sub")
+        if sub_raw is None:
+            return None
+        user_id = int(sub_raw)
     except (jwt.PyJWTError, ValueError, TypeError):
         return None
-    if payload.get("sub") is None:
+
+    if db is not None:
+        admin_user = await db.get(AdminUser, user_id)
+    else:
+        session_factory = get_session_factory()
+        async with session_factory() as session:
+            admin_user = await session.get(AdminUser, user_id)
+
+    if admin_user is None or admin_user.role not in ("admin", "operator"):
         return None
     return payload
 

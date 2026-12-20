@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -45,14 +46,30 @@ class Settings(BaseSettings):
     # Runtime
     log_level: str = "INFO"
     environment: str = "development"
-    phone_lock_ttl_seconds: int = 60
+    phone_lock_ttl_seconds: int = 180
     phone_lock_wait_seconds: int = 30
     wamid_dedup_ttl_seconds: int = 86400
     max_tool_iterations: int = 5
+    webhook_max_body_bytes: int = 1_048_576
 
     # CORS / Frontend
     cors_origins: str = "http://localhost:3000"
     next_public_api_base_url: str = "http://localhost:8000"
+
+    @model_validator(mode="after")
+    def _validate_security_settings(self) -> "Settings":
+        """Enforce strong JWT secrets in production and restrict JWT algorithm."""
+        if self.jwt_algorithm not in {"HS256"}:
+            raise ValueError(f"Unsupported jwt_algorithm '{self.jwt_algorithm}'; must be HS256.")
+        if self.environment.strip().lower() == "production":
+            if (
+                self.jwt_secret_key == "dev-insecure-jwt-secret-override-in-production"
+                or len(self.jwt_secret_key) < 32
+            ):
+                raise ValueError(
+                    "jwt_secret_key must be overridden and at least 32 characters in production."
+                )
+        return self
 
     @property
     def cors_origins_list(self) -> list[str]:

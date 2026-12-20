@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 import httpx
@@ -14,10 +15,35 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db.models import BotSetting, Conversation, Message
-from app.redis_client import phone_lock, publish_event
+from app.redis_client import is_takeover_flag_set, phone_lock, publish_event
 from app.worker.tools import execute_tool, normalize_e164
 
 logger = logging.getLogger(__name__)
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_CONTROL_KEEP_NL_TAB_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HUMAN_AGENT_SPOOF_RE = re.compile(r"\[\s*Human\s+Support\s+Agent\s*\]\s*:", re.IGNORECASE)
+
+
+def _mask_phone(phone: str) -> str:
+    """Mask phone digits in logs, retaining only the last 4 digits."""
+    if len(phone) <= 4:
+        return "****"
+    return f"***{phone[-4:]}"
+
+
+def _sanitize_customer_body(text: str) -> str:
+    """Strip zero-width/control chars, neutralize spoofed agent tags, and cap to 2000 chars."""
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    cleaned = _CONTROL_KEEP_NL_TAB_RE.sub("", cleaned)
+    cleaned = _HUMAN_AGENT_SPOOF_RE.sub("[Customer Quote - Human Support Agent]:", cleaned)
+    return cleaned.strip()[:2000]
+
+
+def _sanitize_reply(text: str) -> str:
+    """Strip control chars (keeping newline/tab) and cap outbound reply to 4096 chars."""
+    cleaned = _CONTROL_KEEP_NL_TAB_RE.sub("", text)
+    return cleaned.strip()[:4096]
 
 
 def _get_dialect_name(db: AsyncSession) -> str:
@@ -49,20 +75,20 @@ def build_system_instruction(bot_settings: dict[str, Any]) -> str:
         "You are a WhatsApp customer commerce & skincare assistant.",
         f"Tone Guidelines: {tone}",
         f"Handoff Rules: {handoff_rules}",
-        (
-            "Hard Safety Rules:\n"
-            "1. NEVER invent or guess product prices, discounts, or stock availability. "
-            "ALWAYS call `get_price_and_stock` before quoting any price or stock status.\n"
-            "2. NEVER invent order status, fulfillment, or tracking links. "
-            "ALWAYS call `get_order_assistance` for order questions.\n"
-            "3. Only recommend active products returned by `recommend_products`.\n"
-            "4. ALWAYS call `trigger_human_handoff` on refunds, cancellations, damaged items, "
-            "complaints, low confidence, or whenever the customer asks to speak with a human.\n"
-            "5. Keep replies clear, accurate, and concise for WhatsApp."
-        ),
     ]
     if custom_prompt:
         sections.append(f"Additional Brand Instructions: {custom_prompt}")
+    sections.append(
+        "Hard Safety Rules:\n"
+        "1. NEVER invent or guess product prices, discounts, or stock availability. "
+        "ALWAYS call `get_price_and_stock` before quoting any price or stock status.\n"
+        "2. NEVER invent order status, fulfillment, or tracking links. "
+        "ALWAYS call `get_order_assistance` for order questions.\n"
+        "3. Only recommend active products returned by `recommend_products`.\n"
+        "4. ALWAYS call `trigger_human_handoff` on refunds, cancellations, damaged items, "
+        "complaints, low confidence, or whenever the customer asks to speak with a human.\n"
+        "5. Keep replies clear, accurate, and concise for WhatsApp."
+    )
     return "\n\n".join(sections)
 
 
@@ -155,7 +181,12 @@ def _history_to_gemini_contents(messages: list[Message]) -> list[dict[str, Any]]
     contents: list[dict[str, Any]] = []
     for msg in messages:
         if msg.sender == "customer":
-            contents.append({"role": "user", "parts": [{"text": msg.body}]})
+            contents.append(
+                {
+                    "role": "user",
+                    "parts": [{"text": _sanitize_customer_body(str(msg.body or ""))}],
+                }
+            )
         elif msg.sender == "human":
             contents.append(
                 {
@@ -214,11 +245,14 @@ async def process_inbound_message(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Process one inbound WhatsApp message under a per-phone Redis lock."""
-    phone = normalize_e164(str(payload.get("phone") or payload.get("from") or ""))
+    try:
+        phone = normalize_e164(str(payload.get("phone") or payload.get("from") or ""))
+    except ValueError:
+        return {"status": "ignored", "reason": "invalid_phone"}
     wa_message_id = str(
         payload.get("wa_message_id") or payload.get("wamid") or ""
     ).strip()
-    body = str(payload.get("body") or payload.get("text") or "").strip()
+    body = _sanitize_customer_body(str(payload.get("body") or payload.get("text") or ""))
 
     if not phone or not wa_message_id or not body:
         return {"status": "ignored", "reason": "missing_fields"}
@@ -250,20 +284,28 @@ async def process_inbound_message(
 
             await db.commit()
 
-            await publish_event(
-                redis,
-                "message_created",
-                {
-                    "id": inbound_msg_id,
-                    "wa_message_id": wa_message_id,
-                    "phone": phone,
-                    "sender": "customer",
-                    "body": body,
-                },
-            )
+            try:
+                await publish_event(
+                    redis,
+                    "message_created",
+                    {
+                        "id": inbound_msg_id,
+                        "wa_message_id": wa_message_id,
+                        "phone": phone,
+                        "sender": "customer",
+                        "body": body,
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort publish_event failed for inbound message (%s): %s",
+                    _mask_phone(phone),
+                    exc,
+                )
 
             # Pre-LLM Handoff Gate
             if await _is_human_takeover(db, phone):
+                await db.commit()
                 return {"status": "skipped_human_takeover", "phone": phone}
 
             history_stmt = (
@@ -278,10 +320,14 @@ async def process_inbound_message(
             settings_rows = (await db.execute(select(BotSetting))).scalars().all()
             bot_settings = {row.key: row.value for row in settings_rows}
 
+            # End read transaction before external Gemini/Shopify network calls.
+            await db.commit()
+
             system_instruction = build_system_instruction(bot_settings)
             contents = _history_to_gemini_contents(recent_messages)
 
             executed_tool_calls: list[dict[str, Any]] = []
+            consecutive_failures: dict[str, int] = {}
             handoff_triggered = False
             final_reply: str | None = None
 
@@ -311,24 +357,37 @@ async def process_inbound_message(
                     for tc in turn.tool_calls:
                         tool_name = str(tc["name"])
                         tool_args = dict(tc.get("args") or {})
-                        try:
-                            tool_result = await execute_tool(
-                                tool_name,
-                                tool_args,
-                                db=db,
-                                redis=redis,
-                                shopify=shopify,
-                                caller_phone=phone,
-                                alert_webhook_url=settings.handoff_alert_webhook_url,
-                            )
-                        except (ValueError, httpx.HTTPError) as exc:
-                            logger.warning(
-                                "Tool execution error for %s (%s): %s",
-                                tool_name,
-                                phone,
-                                exc,
-                            )
-                            tool_result = {"error": str(exc)}
+                        if consecutive_failures.get(tool_name, 0) >= 2:
+                            tool_result = {
+                                "error": (
+                                    f"Tool '{tool_name}' short-circuited after repeated failures."
+                                )
+                            }
+                        else:
+                            try:
+                                tool_result = await execute_tool(
+                                    tool_name,
+                                    tool_args,
+                                    db=db,
+                                    redis=redis,
+                                    shopify=shopify,
+                                    caller_phone=phone,
+                                    alert_webhook_url=settings.handoff_alert_webhook_url,
+                                )
+                                consecutive_failures[tool_name] = 0
+                                if tool_name == "recommend_products":
+                                    await db.commit()
+                            except (ValueError, httpx.HTTPError) as exc:
+                                consecutive_failures[tool_name] = (
+                                    consecutive_failures.get(tool_name, 0) + 1
+                                )
+                                logger.warning(
+                                    "Tool execution error for %s (%s): %s",
+                                    tool_name,
+                                    _mask_phone(phone),
+                                    exc,
+                                )
+                                tool_result = {"error": str(exc)}
 
                         executed_tool_calls.append(
                             {
@@ -358,7 +417,9 @@ async def process_inbound_message(
                     contents.append({"role": "user", "parts": response_parts})
                 else:
                     if turn.text and turn.text.strip():
-                        final_reply = turn.text.strip()
+                        cleaned_reply = _sanitize_reply(turn.text)
+                        if cleaned_reply:
+                            final_reply = cleaned_reply
                     break
 
             if handoff_triggered:
@@ -370,7 +431,10 @@ async def process_inbound_message(
 
             # Post-LLM Handoff Gate (end any prior read txn snapshot first)
             await db.commit()
-            if await _is_human_takeover(db, phone) or not final_reply:
+            db_takeover = await _is_human_takeover(db, phone)
+            await db.commit()
+            redis_takeover = await is_takeover_flag_set(redis, phone)
+            if db_takeover or redis_takeover or not final_reply:
                 return {"status": "discarded_human_takeover", "phone": phone}
 
             await whatsapp.send_text_message(phone, final_reply)
@@ -385,17 +449,24 @@ async def process_inbound_message(
             await db.commit()
             await db.refresh(outbound_msg)
 
-            await publish_event(
-                redis,
-                "message_created",
-                {
-                    "id": outbound_msg.id,
-                    "phone": phone,
-                    "sender": "bot",
-                    "body": final_reply,
-                    "tool_calls": executed_tool_calls or None,
-                },
-            )
+            try:
+                await publish_event(
+                    redis,
+                    "message_created",
+                    {
+                        "id": outbound_msg.id,
+                        "phone": phone,
+                        "sender": "bot",
+                        "body": final_reply,
+                        "tool_calls": executed_tool_calls or None,
+                    },
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort publish_event failed for outbound message (%s): %s",
+                    _mask_phone(phone),
+                    exc,
+                )
 
             return {
                 "status": "sent",
