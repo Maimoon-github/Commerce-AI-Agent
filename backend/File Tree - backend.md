@@ -4,9 +4,15 @@ Root path: /home/maimoon_amin/Antigravity code/Commerce-AI-Agent/backend
 
 ────────────────────────────────────────────────────────────────────────────────
 
+├── 📁 .pytest_cache/
+│   ├── 📁 v/
+│   ├── ⚙️ .gitignore
+│   ├── 📄 CACHEDIR.TAG
+│   └── 📝 README.md
 ├── 📁 alembic/
 │   ├── 📁 versions/
-│   │   └── ⚙️ .gitkeep
+│   │   ├── ⚙️ .gitkeep
+│   │   └── 🐍 0001_initial_schema.py
 │   └── 🐍 env.py
 ├── 📁 app/
 │   ├── 📁 api/
@@ -40,7 +46,9 @@ Root path: /home/maimoon_amin/Antigravity code/Commerce-AI-Agent/backend
 │   ├── 🐍 test_admin_api.py
 │   ├── 🐍 test_webhook.py
 │   └── 🐍 test_worker_and_tools.py
+├── 📝 File Tree - backend.md
 ├── ⚙️ alembic.ini
+├── ⚙️ pytest.ini
 └── 📄 requirements.txt
 
 ────────────────────────────────────────────────────────────────────────────────
