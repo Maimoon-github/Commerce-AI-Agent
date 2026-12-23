@@ -1,19 +1,29 @@
-import { API_BASE_URL } from "@/lib/api";
+import { API_BASE_URL, ApiError, getMe } from "@/lib/api";
 import type { WsConnectionStatus, WsEventEnvelope } from "@/types/admin";
 
 const INITIAL_RECONNECT_DELAY_MS = 1000;
 const MAX_RECONNECT_DELAY_MS = 15000;
 const WS_UNAUTHORIZED_CLOSE_CODE = 1008;
+const WS_ABNORMAL_CLOSE_CODE = 1006;
+const MAX_CONSECUTIVE_PREOPEN_1006 = 3;
 
 export interface AdminWebSocketClientOptions {
   baseUrl?: string;
   onEvent: (event: WsEventEnvelope) => void;
   onStatusChange?: (status: WsConnectionStatus) => void;
   onUnauthorized?: () => void;
+  onAuthProbeNeeded?: () => Promise<unknown>;
 }
 
 function toWebSocketBaseUrl(httpBaseUrl: string): string {
-  const cleaned = httpBaseUrl.replace(/\/+$/, "");
+  const cleaned = httpBaseUrl.trim().replace(/\/+$/, "");
+  if (!cleaned) {
+    if (typeof window !== "undefined" && window.location) {
+      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      return `${protocol}//${window.location.host}`;
+    }
+    return "";
+  }
   if (cleaned.startsWith("https://")) {
     return `wss://${cleaned.slice("https://".length)}`;
   }
@@ -26,23 +36,39 @@ function toWebSocketBaseUrl(httpBaseUrl: string): string {
   return `ws://${cleaned}`;
 }
 
+function isUnauthorizedError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 401;
+  }
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "status" in err &&
+    (err as { status?: unknown }).status === 401
+  );
+}
+
 export class AdminWebSocketClient {
-  private readonly wsUrl: string;
+  private readonly baseUrl: string;
   private readonly onEvent: (event: WsEventEnvelope) => void;
   private readonly onStatusChange?: (status: WsConnectionStatus) => void;
   private readonly onUnauthorized?: () => void;
+  private readonly onAuthProbeNeeded: () => Promise<unknown>;
 
   private socket: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
+  private consecutivePreOpen1006 = 0;
   private manuallyDisconnected = false;
 
   constructor(options: AdminWebSocketClientOptions) {
-    const base = toWebSocketBaseUrl(options.baseUrl ?? API_BASE_URL);
-    this.wsUrl = `${base}/api/admin/ws`;
+    this.baseUrl = options.baseUrl ?? API_BASE_URL;
     this.onEvent = options.onEvent;
     this.onStatusChange = options.onStatusChange;
     this.onUnauthorized = options.onUnauthorized;
+    this.onAuthProbeNeeded =
+      options.onAuthProbeNeeded ??
+      (() => getMe({ suppressUnauthorizedRedirect: true }));
   }
 
   connect(): void {
@@ -61,14 +87,18 @@ export class AdminWebSocketClient {
     this.manuallyDisconnected = false;
     this.onStatusChange?.("connecting");
 
-    const socket = new WebSocket(this.wsUrl);
+    const wsUrl = `${toWebSocketBaseUrl(this.baseUrl)}/api/admin/ws`;
+    const socket = new WebSocket(wsUrl);
     this.socket = socket;
+    let opened = false;
 
     socket.onopen = () => {
       if (this.socket !== socket) {
         return;
       }
+      opened = true;
       this.reconnectAttempt = 0;
+      this.consecutivePreOpen1006 = 0;
       this.onStatusChange?.("connected");
     };
 
@@ -106,9 +136,21 @@ export class AdminWebSocketClient {
       }
 
       if (closeEvent.code === WS_UNAUTHORIZED_CLOSE_CODE) {
+        this.consecutivePreOpen1006 = 0;
         this.clearReconnectTimer();
         this.onStatusChange?.("unauthorized");
         this.onUnauthorized?.();
+        return;
+      }
+
+      if (!opened && closeEvent.code === WS_ABNORMAL_CLOSE_CODE) {
+        this.consecutivePreOpen1006 += 1;
+      } else {
+        this.consecutivePreOpen1006 = 0;
+      }
+
+      if (this.consecutivePreOpen1006 >= MAX_CONSECUTIVE_PREOPEN_1006) {
+        void this.probeAuthAndReconnect();
         return;
       }
 
@@ -121,6 +163,7 @@ export class AdminWebSocketClient {
     this.manuallyDisconnected = true;
     this.clearReconnectTimer();
     this.reconnectAttempt = 0;
+    this.consecutivePreOpen1006 = 0;
 
     if (this.socket) {
       const activeSocket = this.socket;
@@ -138,6 +181,29 @@ export class AdminWebSocketClient {
     }
 
     this.onStatusChange?.("disconnected");
+  }
+
+  private async probeAuthAndReconnect(): Promise<void> {
+    this.onStatusChange?.("disconnected");
+    try {
+      await this.onAuthProbeNeeded();
+    } catch (err) {
+      if (this.manuallyDisconnected) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        this.clearReconnectTimer();
+        this.consecutivePreOpen1006 = 0;
+        this.onStatusChange?.("unauthorized");
+        this.onUnauthorized?.();
+        return;
+      }
+    }
+    if (this.manuallyDisconnected) {
+      return;
+    }
+    this.consecutivePreOpen1006 = 0;
+    this.scheduleReconnect();
   }
 
   private clearReconnectTimer(): void {

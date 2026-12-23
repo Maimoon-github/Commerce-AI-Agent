@@ -103,12 +103,13 @@ export function OrderSidebar({ phone, orders, isLoading }: OrderSidebarProps) {
             {orders.map((order, index) => {
               const title =
                 order.order_number || order.order_id || `Order #${index + 1}`;
-              const safeOrderUrl = isSafeExternalUrl(order.order_status_url)
-                ? order.order_status_url
-                : undefined;
-              const safeTrackingUrls = (order.tracking_urls ?? []).filter((url) =>
-                isSafeExternalUrl(url),
-              );
+              const safeOrderUrl =
+                order.order_status_url && isSafeExternalUrl(order.order_status_url)
+                  ? order.order_status_url.trim()
+                  : undefined;
+              const safeTrackingUrls = (order.tracking_urls ?? [])
+                .filter((url) => isSafeExternalUrl(url))
+                .map((url) => url.trim());
 
               return (
                 <li

@@ -12,6 +12,8 @@ const STANDARD_KEYS = new Set([
   "confidence_threshold",
 ]);
 
+const RESERVED_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 interface CustomSettingEntry {
   id: string;
   key: string;
@@ -248,6 +250,8 @@ export function BotSettingsEditor() {
       let keyError: string | null = null;
       if (!trimmedKey) {
         keyError = "Key name is required.";
+      } else if (RESERVED_OBJECT_KEYS.has(trimmedKey)) {
+        keyError = `Key "${trimmedKey}" is reserved and cannot be used.`;
       } else if (STANDARD_KEYS.has(trimmedKey)) {
         keyError = `"${trimmedKey}" is managed by the standard section above.`;
       } else if ((keyCounts.get(trimmedKey) ?? 0) > 1) {
@@ -312,6 +316,9 @@ export function BotSettingsEditor() {
     id: string,
     patch: Partial<Pick<CustomSettingEntry, "key" | "rawJson">>,
   ) => {
+    if (!isAdmin || isSaving) {
+      return;
+    }
     setCustomEntries((prev) =>
       prev.map((entry) => (entry.id === id ? { ...entry, ...patch } : entry)),
     );
@@ -341,17 +348,21 @@ export function BotSettingsEditor() {
       return;
     }
 
-    const payload: Record<string, unknown> = {
-      tone_guidelines: toneGuidelines,
-      system_prompt: systemPrompt,
-      handoff_triggers: handoffTriggers,
-      confidence_threshold: clampConfidence(confidenceThreshold, 0.7),
-    };
+    const payload = Object.create(null) as Record<string, unknown>;
+    payload.tone_guidelines = toneGuidelines;
+    payload.system_prompt = systemPrompt;
+    payload.handoff_triggers = handoffTriggers;
+    payload.confidence_threshold = clampConfidence(confidenceThreshold, 0.7);
 
     for (let idx = 0; idx < customEntries.length; idx += 1) {
       const entry = customEntries[idx];
+      const trimmedKey = entry.key.trim();
+      if (RESERVED_OBJECT_KEYS.has(trimmedKey)) {
+        setErrorMessage(`Key "${trimmedKey}" is reserved and cannot be used.`);
+        return;
+      }
       const validation = customEntryValidation[idx];
-      payload[entry.key.trim()] = validation.parsedValue;
+      payload[trimmedKey] = validation.parsedValue;
     }
 
     setIsSaving(true);

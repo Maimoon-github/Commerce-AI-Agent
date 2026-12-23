@@ -86,6 +86,42 @@ async def test_admin_auth_login_logout_and_unauthenticated_401(
 
 
 @pytest.mark.asyncio
+async def test_admin_auth_me_endpoint(
+    client: httpx.AsyncClient,
+    admin_user: AdminUser,
+    operator_user: AdminUser,
+) -> None:
+    unauth = await client.get("/api/admin/auth/me")
+    assert unauth.status_code == 401
+
+    bearer_resp = await client.get(
+        "/api/admin/auth/me",
+        headers=_auth_headers(admin_user),
+    )
+    assert bearer_resp.status_code == 200
+    bearer_data = bearer_resp.json()
+    assert bearer_data["id"] == admin_user.id
+    assert bearer_data["email"] == admin_user.email
+    assert bearer_data["role"] == "admin"
+
+    operator_token = create_access_token(
+        operator_user.id,
+        operator_user.email,
+        operator_user.role,
+    )
+    client.cookies.set("access_token", operator_token)
+    try:
+        cookie_resp = await client.get("/api/admin/auth/me")
+    finally:
+        client.cookies.clear()
+    assert cookie_resp.status_code == 200
+    cookie_data = cookie_resp.json()
+    assert cookie_data["id"] == operator_user.id
+    assert cookie_data["email"] == operator_user.email
+    assert cookie_data["role"] == "operator"
+
+
+@pytest.mark.asyncio
 async def test_list_tickets_filters_by_status_and_assigned_to(
     client: httpx.AsyncClient,
     fake_db: InMemoryAsyncDB,

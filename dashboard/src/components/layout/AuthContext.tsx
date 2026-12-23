@@ -6,17 +6,16 @@ import React, {
   useContext,
   useEffect,
   useMemo,
-  useSyncExternalStore,
+  useState,
 } from "react";
 import { useRouter } from "next/navigation";
 import {
+  getMe,
   login as apiLogin,
   logout as apiLogout,
   setUnauthorizedHandler,
 } from "@/lib/api";
 import type { AdminUser } from "@/types/admin";
-
-const SESSION_STORAGE_KEY = "commerce_admin_user";
 
 export interface AuthContextValue {
   user: AdminUser | null;
@@ -28,52 +27,6 @@ export interface AuthContextValue {
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
-
-const storeListeners = new Set<() => void>();
-
-function notifyAuthStore(): void {
-  for (const listener of storeListeners) {
-    listener();
-  }
-}
-
-function subscribeAuthStore(listener: () => void): () => void {
-  storeListeners.add(listener);
-  if (typeof window === "undefined") {
-    return () => {
-      storeListeners.delete(listener);
-    };
-  }
-  const onStorage = (event: StorageEvent) => {
-    if (event.storageArea === window.sessionStorage && event.key === SESSION_STORAGE_KEY) {
-      listener();
-    }
-  };
-  window.addEventListener("storage", onStorage);
-  return () => {
-    storeListeners.delete(listener);
-    window.removeEventListener("storage", onStorage);
-  };
-}
-
-function getRawSessionUserSnapshot(): string | null {
-  if (typeof window === "undefined") {
-    return null;
-  }
-  try {
-    return window.sessionStorage.getItem(SESSION_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function getServerRawSnapshot(): string | null {
-  return null;
-}
-
-function emptySubscribe(): () => void {
-  return () => {};
-}
 
 function sanitizeAdminUser(raw: unknown): AdminUser | null {
   if (!raw || typeof raw !== "object") {
@@ -101,61 +54,44 @@ function sanitizeAdminUser(raw: unknown): AdminUser | null {
   };
 }
 
-function parseStoredUser(rawJson: string | null): AdminUser | null {
-  if (!rawJson) {
-    return null;
-  }
-  try {
-    return sanitizeAdminUser(JSON.parse(rawJson) as unknown);
-  } catch {
-    return null;
-  }
-}
-
-function writeSessionUser(user: AdminUser | null): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  try {
-    if (user) {
-      window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(user));
-    } else {
-      window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage quota or restricted-mode failures; in-memory/cookie flow still proceeds.
-  }
-  notifyAuthStore();
-}
-
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
-  const isReady = useSyncExternalStore(
-    emptySubscribe,
-    () => true,
-    () => false,
-  );
-  const rawStoredUser = useSyncExternalStore(
-    subscribeAuthStore,
-    getRawSessionUserSnapshot,
-    getServerRawSnapshot,
-  );
-
-  const user = useMemo(() => parseStoredUser(rawStoredUser), [rawStoredUser]);
+  const [user, setUser] = useState<AdminUser | null>(null);
+  const [isReady, setIsReady] = useState(false);
 
   const clearSession = useCallback(() => {
-    writeSessionUser(null);
+    setUser(null);
   }, []);
 
   useEffect(() => {
-    if (isReady && rawStoredUser !== null && user === null) {
-      writeSessionUser(null);
-    }
-  }, [isReady, rawStoredUser, user]);
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const profile = await getMe({ suppressUnauthorizedRedirect: true });
+        const sanitized = sanitizeAdminUser(profile);
+        if (!cancelled) {
+          setUser(sanitized);
+        }
+      } catch {
+        if (!cancelled) {
+          setUser(null);
+        }
+      } finally {
+        if (!cancelled) {
+          setIsReady(true);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      writeSessionUser(null);
+      setUser(null);
       router.replace("/login");
     });
 
@@ -166,13 +102,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback(async (email: string, password: string): Promise<AdminUser> => {
     const response = await apiLogin({ email, password });
-    const sanitized = sanitizeAdminUser(response?.user);
+    let sanitized = sanitizeAdminUser(response?.user);
+    if (!sanitized) {
+      const profile = await getMe({ suppressUnauthorizedRedirect: true });
+      sanitized = sanitizeAdminUser(profile);
+    }
     if (!sanitized) {
       throw new Error(
         "Sign-in succeeded, but the server did not return a valid operator profile.",
       );
     }
-    writeSessionUser(sanitized);
+    setUser(sanitized);
+    setIsReady(true);
     return sanitized;
   }, []);
 
@@ -182,7 +123,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Best-effort server logout; always clear client session and redirect.
     } finally {
-      writeSessionUser(null);
+      setUser(null);
       router.replace("/login");
     }
   }, [router]);

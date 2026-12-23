@@ -1,4 +1,5 @@
 import type {
+  AdminUser,
   AnalyticsSummaryResponse,
   BotSettingsResponse,
   BotSettingsUpdateRequest,
@@ -17,8 +18,14 @@ import type {
   TicketStatus,
 } from "@/types/admin";
 
+const envApiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+
 export const API_BASE_URL = (
-  process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000"
+  envApiBaseUrl
+    ? envApiBaseUrl
+    : process.env.NODE_ENV === "production"
+      ? ""
+      : "http://localhost:8000"
 ).replace(/\/+$/, "");
 
 export class ApiError extends Error {
@@ -116,27 +123,36 @@ function formatFastApiDetail(rawBody: unknown, status: number, statusText: strin
   return statusText || `Request failed with status ${status}`;
 }
 
+export interface ApiRequestOptions extends RequestInit {
+  suppressUnauthorizedRedirect?: boolean;
+}
+
 export async function apiRequest<T>(
   path: string,
-  init: RequestInit = {},
+  init: ApiRequestOptions = {},
 ): Promise<T> {
+  const { suppressUnauthorizedRedirect = false, ...fetchInit } = init;
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   const url = `${API_BASE_URL}${normalizedPath}`;
 
-  const headers = new Headers(init.headers);
+  const headers = new Headers(fetchInit.headers);
   if (!headers.has("Accept")) {
     headers.set("Accept", "application/json");
   }
+  const method = (fetchInit.method ?? "GET").toUpperCase();
+  if ((method === "POST" || method === "PUT") && !headers.has("X-Requested-With")) {
+    headers.set("X-Requested-With", "fetch");
+  }
   if (
-    init.body !== undefined &&
-    !(typeof FormData !== "undefined" && init.body instanceof FormData) &&
+    fetchInit.body !== undefined &&
+    !(typeof FormData !== "undefined" && fetchInit.body instanceof FormData) &&
     !headers.has("Content-Type")
   ) {
     headers.set("Content-Type", "application/json");
   }
 
   const response = await fetch(url, {
-    ...init,
+    ...fetchInit,
     credentials: "include",
     headers,
   });
@@ -153,7 +169,11 @@ export async function apiRequest<T>(
 
   if (!response.ok) {
     const pathWithoutQuery = normalizedPath.split("?")[0];
-    if (response.status === 401 && pathWithoutQuery !== "/api/admin/auth/login") {
+    if (
+      response.status === 401 &&
+      !suppressUnauthorizedRedirect &&
+      pathWithoutQuery !== "/api/admin/auth/login"
+    ) {
       unauthorizedHandler?.();
     }
 
@@ -187,6 +207,14 @@ export function login(payload: LoginRequest): Promise<LoginResponse> {
 export function logout(): Promise<{ status: string }> {
   return apiRequest<{ status: string }>("/api/admin/auth/logout", {
     method: "POST",
+  });
+}
+
+export function getMe(options?: {
+  suppressUnauthorizedRedirect?: boolean;
+}): Promise<AdminUser> {
+  return apiRequest<AdminUser>("/api/admin/auth/me", {
+    suppressUnauthorizedRedirect: options?.suppressUnauthorizedRedirect ?? false,
   });
 }
 

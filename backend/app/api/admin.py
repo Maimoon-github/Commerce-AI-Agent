@@ -183,6 +183,14 @@ async def logout_admin(response: Response) -> dict[str, str]:
     return {"status": "ok"}
 
 
+@router.get("/auth/me", response_model=AdminUserOut)
+async def get_current_admin_profile(
+    current_admin: AdminUser = Depends(get_current_admin),
+) -> AdminUserOut:
+    """Return the authenticated admin/operator profile."""
+    return AdminUserOut.model_validate(current_admin)
+
+
 @router.get("/tickets", response_model=TicketListResponse)
 async def list_tickets(
     ticket_status: str | None = Query(default=None, alias="status"),
